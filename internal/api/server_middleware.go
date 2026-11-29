@@ -26,6 +26,7 @@ import (
 
 var corsExposedResponseHeaders = []string{
 	logging.CPATraceIDHeader,
+	"X-CPA-Request-Id",
 	"X-CPA-VERSION",
 	"X-CPA-COMMIT",
 	"X-CPA-BUILD-DATE",
@@ -73,6 +74,19 @@ func (s *Server) maxRequestBodyBytes() int64 {
 		return 0
 	}
 	return cfg.MaxRequestBodyBytes
+}
+
+func (s *Server) exposeRequestID(c *gin.Context) {
+	cfg := s.getConfig()
+	if cfg != nil && cfg.ExposeRequestID {
+		if id := logging.GetGinRequestID(c); id != "" {
+			c.Header("X-CPA-Request-Id", id)
+			if !cfg.PassthroughHeaders {
+				c.Header("X-Request-Id", id)
+			}
+		}
+	}
+	c.Next()
 }
 
 type requestBodyTracker struct {
