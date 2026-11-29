@@ -327,6 +327,8 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
+	// StrictRequestFields rejects stateful continuation and changes to caller-supplied output budget or reasoning in Codex HTTP Responses.
+	StrictRequestFields bool `yaml:"strict-request-fields" json:"strict-request-fields"`
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
 	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
 	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
