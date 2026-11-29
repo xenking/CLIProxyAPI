@@ -478,6 +478,9 @@ client:
 # Shared upstream behavior applies to OAuth and API-key credentials.
 upstream:
   codex:
+    # Return 400 if Codex HTTP Responses receives previous_response_id, or would change an explicit
+    # max_output_tokens, reasoning.effort, or reasoning.summary. Does not change native WebSockets.
+    strict-request-fields: false
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false

@@ -32,6 +32,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		}
 		return e.executeOpenAIImageStream(ctx, auth, req, opts)
 	}
+	strictSource := e.strictCodexHTTPSource(req, opts)
+	if err = rejectCodexHTTPContinuation(strictSource); err != nil {
+		return nil, err
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	isCompat, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel)
 	if errExpand != nil {
@@ -130,6 +134,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
 		return nil, errFinal
+	}
+	if err = validateCodexHTTPFields(strictSource, upstreamBody); err != nil {
+		return nil, err
 	}
 	body = upstreamBody
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
