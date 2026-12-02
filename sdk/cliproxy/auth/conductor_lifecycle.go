@@ -97,6 +97,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		return nil, errMutation
 	}
 	defer releaseMutation()
+	journalBlocked := checkRefreshJournal(m.refreshJournalDir(), auth)
 	now := time.Now()
 	if auth.Generation == 0 {
 		auth.Generation = 1
@@ -126,6 +127,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
+	}
+	if journalBlocked {
+		markRefreshUncertain(auth)
 	}
 	auth.Generation = 1
 	// Serialize this credential, but release the manager lock during store I/O.
@@ -289,6 +293,7 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, false, false, fmt.Errorf("update auth: %w", errWeight)
 	}
+	journalBlocked := mode == updateModeReplace && checkRefreshJournal(m.refreshJournalDir(), auth)
 	isFileSnapshot := mode == updateModeReplace && auth.HasFileSnapshot()
 	if isFileSnapshot {
 		m.mu.RLock()
@@ -482,9 +487,9 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
 	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
 		// A minted Meta key must reach the store before requests can use it.
-		if persistMetaMint {
+		if persistMetaMint || refreshTransactionFrom(ctx) != nil {
 			m.mu.Unlock()
-			return nil, false, false, fmt.Errorf("persist meta auth: %w", errPersist)
+			return nil, false, false, fmt.Errorf("persist prepared or refreshed auth: %w", errPersist)
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
@@ -500,6 +505,9 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		applyPreservedRejectedTokens(existing, probe, mode == updateModeRefresh)
 		auth.RejectedAccessToken = probe.RejectedAccessToken
 		auth.RejectedSIWCAccessToken = probe.RejectedSIWCAccessToken
+	}
+	if journalBlocked {
+		markRefreshUncertain(auth)
 	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
@@ -614,9 +622,15 @@ func (m *Manager) Load(ctx context.Context) error {
 	if store == nil {
 		return nil
 	}
+	dir := m.refreshJournalDir()
 	items, err := store.List(ctx)
 	if err != nil {
 		return err
+	}
+	for _, auth := range items {
+		if recoverRefreshJournal(dir, auth) {
+			markRefreshUncertain(auth)
+		}
 	}
 	m.mu.Lock()
 	previousAuths := m.auths

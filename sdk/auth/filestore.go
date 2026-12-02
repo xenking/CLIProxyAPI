@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
+	log "github.com/sirupsen/logrus"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -72,6 +75,8 @@ func (s *FileTokenStore) SetBaseDir(dir string) {
 }
 
 // Save persists token storage and metadata to the resolved auth file path.
+func (s *FileTokenStore) RefreshJournalDir() string { return s.baseDirSnapshot() }
+
 func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (string, error) {
 	if auth == nil {
 		return "", fmt.Errorf("auth filestore: auth is nil")
@@ -100,6 +105,9 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := cliproxyauth.ValidateRefreshSave(ctx); err != nil {
+		return "", err
+	}
 
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
@@ -124,7 +132,13 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 			if setter, ok := auth.Storage.(metadataSetter); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
-			if err = auth.Storage.SaveTokenToFile(path); err != nil {
+			save := auth.Storage.SaveTokenToFile
+			if oauthrefresh.FromContext(ctx) != nil {
+				err = oauthrefresh.ReplaceCredential(path, save)
+			} else {
+				err = save(path)
+			}
+			if err != nil {
 				return "", err
 			}
 		case auth.Metadata != nil:
@@ -137,23 +151,11 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 				if jsonEqual(existing, raw) {
 					break
 				}
-				file, errOpen := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
-				if errOpen != nil {
-					return "", fmt.Errorf("auth filestore: open existing failed: %w", errOpen)
-				}
-				if _, errWrite := file.Write(raw); errWrite != nil {
-					_ = file.Close()
-					return "", fmt.Errorf("auth filestore: write existing failed: %w", errWrite)
-				}
-				if errClose := file.Close(); errClose != nil {
-					return "", fmt.Errorf("auth filestore: close existing failed: %w", errClose)
-				}
-			} else if os.IsNotExist(errRead) {
-				if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
-					return "", fmt.Errorf("auth filestore: write file failed: %w", errWrite)
-				}
-			} else {
+			} else if !os.IsNotExist(errRead) {
 				return "", fmt.Errorf("auth filestore: read existing failed: %w", errRead)
+			}
+			if errWrite := oauthrefresh.Replace(path, auth.Metadata); errWrite != nil {
+				return "", fmt.Errorf("auth filestore: replace credential failed: %w", errWrite)
 			}
 		default:
 			return "", fmt.Errorf("auth filestore: nothing to persist for %s", auth.ID)
@@ -171,6 +173,14 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 		auth.FileName = auth.ID
 	}
 
+	if err := cliproxyauth.CommitRefreshSave(ctx, path, auth); err != nil {
+		return path, err
+	}
+	if cliproxyauth.HasAuthCreationIntent(ctx) {
+		if err := cliproxyauth.CompleteRefreshLogin(s.baseDirSnapshot(), path, auth); err != nil {
+			return path, err
+		}
+	}
 	return path, nil
 }
 
@@ -190,6 +200,11 @@ func (s *FileTokenStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error)
 		}
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
 			return nil
+		}
+		if _, errStat := os.Lstat(path + ".lock"); errStat == nil {
+			if errLock := codex.WithFileLock(path, func() error { return nil }); errLock != nil {
+				log.WithError(errLock).Warn("could not migrate old credential lock")
+			}
 		}
 		auths, errReadAuths := s.readAuthFiles(path, dir)
 		if errReadAuths != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"io"
 	"net/http"
 	"net/url"
@@ -35,7 +36,11 @@ func (e *AntigravityExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Au
 }
 
 func (e *AntigravityExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
-	return antigravityProjectIDFromAuth(auth) == ""
+	if auth == nil {
+		return false
+	}
+	expiry, _ := auth.ExpirationTime()
+	return antigravityProjectIDFromAuth(auth) == "" || expiry.Before(time.Now().Add(antigravityRequestTokenSafetyWindow))
 }
 
 func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
@@ -81,9 +86,7 @@ func (e *AntigravityExecutor) ensureAccessToken(ctx context.Context, auth *clipr
 	}
 	refreshCtx := context.Background()
 	if ctx != nil {
-		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
-			refreshCtx = context.WithValue(refreshCtx, "cliproxy.roundtripper", rt)
-		}
+		refreshCtx = context.WithoutCancel(ctx)
 	}
 	if refreshed, handled, err := helps.RefreshAuthViaHome(refreshCtx, e.cfg, auth); handled {
 		if err != nil {
@@ -97,6 +100,9 @@ func (e *AntigravityExecutor) ensureAccessToken(ctx context.Context, auth *clipr
 		return token, refreshed, nil
 	}
 
+	if auth.RegistrationEpoch != 0 && oauthrefresh.FromContext(refreshCtx) == nil && auth.Attributes[cliproxyauth.AttributeSourceBackend] == cliproxyauth.AuthSourceFile {
+		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "Antigravity credential must be refreshed by the auth manager"}
+	}
 	updated, errRefresh := e.refreshToken(refreshCtx, auth.Clone())
 	if errRefresh != nil {
 		return "", nil, errRefresh
@@ -117,7 +123,7 @@ func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyau
 	}
 	refreshToken = strings.TrimSpace(refreshToken)
 
-	result, errRefresh, _ := antigravityRefreshGroup.Do(refreshToken, func() (interface{}, error) {
+	result, errRefresh, _ := antigravityRefreshGroup.Do(oauthrefresh.FlightKey(ctx, refreshToken), func() (interface{}, error) {
 		// A caller may leave, but shared credential acquisition must still be bounded.
 		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), antigravityCredentialAcquisitionTimeout)
 		defer cancelRefresh()
@@ -167,7 +173,7 @@ func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth
 	httpReq.Header.Set("User-Agent", "Go-http-client/2.0")
 
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "oauth_refresh").Do(httpReq)
+	httpResp, errDo := oauthrefresh.Do(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "oauth_refresh"), httpReq, refreshToken)
 	if errDo != nil {
 		return nil, errDo
 	}

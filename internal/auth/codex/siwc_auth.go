@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"io"
 	"net/http"
 	"net/url"
@@ -110,7 +111,7 @@ func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clien
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, errDo := o.httpClient.Do(req)
+	resp, errDo := oauthrefresh.Do(o.httpClient, req, form.Get("refresh_token"))
 	if errDo != nil {
 		return nil, fmt.Errorf("SIWC token request failed: %w", errDo)
 	}
@@ -217,7 +218,7 @@ func (o *CodexAuth) RefreshSIWCTokens(ctx context.Context, refreshToken, clientI
 	}
 
 	sfKey := clientID + ":" + refreshToken
-	result, errSF, _ := siwcRefreshGroup.Do(sfKey, func() (any, error) {
+	result, errSF, _ := siwcRefreshGroup.Do(oauthrefresh.FlightKey(ctx, sfKey), func() (any, error) {
 		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
 		defer cancelRefresh()
 		form := url.Values{
@@ -256,7 +257,7 @@ func (o *CodexAuth) RefreshSIWCTokensWithRetry(ctx context.Context, refreshToken
 		if errRefresh == nil {
 			return tokenData, nil
 		}
-		if isNonRetryableRefreshErr(errRefresh) {
+		if !oauthrefresh.RetryAllowed(ctx, refreshToken) || isNonRetryableRefreshErr(errRefresh) {
 			log.Warnf("SIWC token refresh attempt %d failed with non-retryable error: %v", attempt+1, errRefresh)
 			return nil, errRefresh
 		}

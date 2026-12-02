@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"io"
 	"net/http"
 	"net/url"
@@ -585,7 +586,7 @@ func (c *DeviceFlowClient) RefreshToken(ctx context.Context, refreshToken string
 	refreshToken = strings.TrimSpace(refreshToken)
 	flightKey := c.tokenURL() + ":" + refreshToken
 
-	result, err, _ := kimiRefreshGroup.Do(flightKey, func() (interface{}, error) {
+	result, err, _ := kimiRefreshGroup.Do(oauthrefresh.FlightKey(ctx, flightKey), func() (interface{}, error) {
 		return c.refreshTokenSingleFlight(context.WithoutCancel(ctx), refreshToken)
 	})
 	if err != nil {
@@ -614,7 +615,7 @@ func (c *DeviceFlowClient) refreshTokenSingleFlight(ctx context.Context, refresh
 		req.Header.Set(k, v)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := oauthrefresh.Do(c.httpClient, req, refreshToken)
 	if err != nil {
 		return nil, fmt.Errorf("kimi: refresh request failed: %w", err)
 	}

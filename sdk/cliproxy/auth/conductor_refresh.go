@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"net/http"
 	"strconv"
 	"strings"
@@ -944,6 +945,16 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 
+	result, err, _ := m.refreshFlights.Do(id, func() (any, error) {
+		return m.runCredentialRefresh(ctx, id, failedAccessToken, registrationEpoch, forceRefresh)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result.(*Auth).Clone(), nil
+}
+
+func (m *Manager) runCredentialRefresh(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64, forceRefresh bool) (*Auth, error) {
 	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})
 	lock, _ := lockValue.(*authRefreshLock)
 	if lock == nil {
@@ -968,6 +979,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
 		return nil, errors.New("auth registration changed before refresh")
 	}
+	if auth.LastError != nil && auth.LastError.Code == refreshUncertainCode && !forceRefresh {
+		return nil, oauthrefresh.ErrRelogin
+	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}
@@ -983,7 +997,25 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 
 	base := auth.Clone()
+	ctx, tx, err := m.beginRefreshTransaction(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+	if tx != nil {
+		defer tx.release()
+	}
 	updated, err := exec.Refresh(ctx, base.Clone())
+	if tx != nil {
+		if tx.attempt.Unresolved(err == nil) || errors.Is(err, oauthrefresh.ErrRelogin) {
+			return nil, m.failRefreshTransaction(tx, base, true, err)
+		}
+		if err != nil {
+			err = m.failRefreshTransaction(tx, base, false, err)
+			if errors.Is(err, oauthrefresh.ErrRelogin) {
+				return nil, err
+			}
+		}
+	}
 	now := time.Now()
 	if err != nil && errors.Is(err, context.Canceled) {
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
@@ -1153,6 +1185,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	// A successful refresh may have rotated upstream tokens after cancellation.
 	// Commit its result with context values intact; keep epoch checks and save ordering.
 	saved, errUpdate := m.UpdateRefreshedAuth(context.WithoutCancel(ctx), base, updated)
+	if tx != nil && !tx.saved {
+		return nil, m.failRefreshTransaction(tx, base, true, errUpdate)
+	}
 	if errUpdate != nil {
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)

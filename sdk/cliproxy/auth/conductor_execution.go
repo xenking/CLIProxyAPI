@@ -1552,8 +1552,9 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 	}
 
 	var prepareMu *sync.Mutex
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
-		// Meta also mints on 401 recovery. Serialize both paths per credential.
+	journaledPrepare := strings.EqualFold(auth.Provider, "meta") || strings.EqualFold(auth.Provider, "antigravity")
+	if journaledPrepare {
+		// Request-time OAuth refresh uses the same owner as automatic refresh.
 		lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})
 		prepareMu = &lockValue.(*authRefreshLock).mu
 	} else {
@@ -1579,7 +1580,29 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 	}
 
 	base := target.Clone()
+	var tx *refreshTransaction
+	if journaledPrepare {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		var err error
+		ctx, tx, err = m.beginRefreshTransaction(ctx, base)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if tx != nil {
+		defer tx.release()
+	}
 	updated, errPrepare := preparer.PrepareRequestAuth(ctx, base.Clone())
+	if tx != nil {
+		if tx.attempt.Unresolved(errPrepare == nil && updated != nil) {
+			return nil, m.failRefreshTransaction(tx, base, true, errPrepare)
+		}
+		if errPrepare != nil || updated == nil {
+			errPrepare = m.failRefreshTransaction(tx, base, false, errPrepare)
+		}
+	}
 	if errPrepare != nil {
 		return auth, errPrepare
 	}
@@ -1587,7 +1610,13 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 		return target, nil
 	}
 
+	if tx != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 	saved, errUpdate := m.UpdatePreparedAuth(ctx, base, updated)
+	if tx != nil && !tx.saved {
+		return nil, m.failRefreshTransaction(tx, base, true, errUpdate)
+	}
 	if errUpdate != nil {
 		return nil, errUpdate
 	}

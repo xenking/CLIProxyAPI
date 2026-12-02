@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"net/http"
 	"strings"
 	"time"
@@ -104,7 +105,7 @@ func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 		}
 	}
 
-	mintRes, err, _ := metaRefreshGroup.Do(dcaToken, func() (any, error) {
+	mintRes, err, _ := metaRefreshGroup.Do(oauthrefresh.FlightKey(ctx, dcaToken), func() (any, error) {
 		authSvc := metaauth.NewMetaAuthWithProxyURL(e.cfg, auth.ProxyURL)
 		return authSvc.MintAPIKey(ctx, dcaToken)
 	})
@@ -212,6 +213,9 @@ func (e *MetaExecutor) ensureAuth(ctx context.Context, auth *cliproxyauth.Auth) 
 	_, token := metaCreds(auth)
 	if token == "" {
 		if dcaToken := extractDCAToken(auth); dcaToken != "" {
+			if auth.RegistrationEpoch != 0 && auth.Attributes[cliproxyauth.AttributeSourceBackend] == cliproxyauth.AuthSourceFile {
+				return nil, statusErr{code: http.StatusUnauthorized, msg: "Meta credential must be prepared by the auth manager"}
+			}
 			refreshed, err := e.Refresh(ctx, auth)
 			if err != nil {
 				return nil, err
