@@ -12,6 +12,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
 
 // ProviderExecutor defines the contract required by Manager to execute provider calls.
@@ -330,7 +331,8 @@ type Manager struct {
 	// refreshLocks serializes credential refresh and request-auth preparation
 	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
 	// not race the same credential.
-	refreshLocks sync.Map
+	refreshLocks   sync.Map
+	refreshFlights singleflight.Group
 	// homePrepareMu guards homePrepareFlights for coalescing concurrent Home
 	// snapshot preparations without reading or mutating local auth state.
 	homePrepareMu      sync.Mutex

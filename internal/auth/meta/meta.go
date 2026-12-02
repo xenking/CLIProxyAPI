@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"io"
 	"net/http"
 	"net/url"
@@ -453,7 +454,7 @@ func (a *MetaAuth) MintAPIKey(ctx context.Context, dcaToken string) (*MintedKeyR
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := a.httpClient.Do(req)
+	resp, err := oauthrefresh.Do(a.httpClient, req, dcaToken)
 	if err != nil {
 		return nil, fmt.Errorf("meta auth: mint request failed: %w", err)
 	}

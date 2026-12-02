@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -71,7 +72,7 @@ func ExchangeAntigravityGrant(ctx context.Context, client *http.Client, refreshT
 	// and Go-http-client/1.1 on HTTP/1.1, matching the negotiated wire protocol.
 
 	reqStart := now()
-	httpResp, errDo := client.Do(httpReq)
+	httpResp, errDo := oauthrefresh.Do(client, httpReq, refreshToken)
 	if errDo != nil {
 		return nil, errDo
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -4058,6 +4059,49 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 
 	base := target.Clone()
+	journaledPrepare := strings.EqualFold(strings.TrimSpace(provider), "meta") || strings.EqualFold(strings.TrimSpace(provider), "antigravity")
+	var tx *refreshTransaction
+	if journaledPrepare {
+		var errTx error
+		ctx, tx, errTx = m.beginRefreshTransaction(ctx, base)
+		if errTx != nil {
+			return nil, errTx
+		}
+		if tx != nil {
+			defer func() {
+				if tx.done {
+					return
+				}
+				if err != nil || prepared == nil {
+					uncertain := tx.attempt.Unresolved(false) || errors.Is(err, oauthrefresh.ErrRelogin)
+					if uncertain {
+						err = m.failRefreshTransaction(tx, base, true, err)
+						prepared = nil
+						return
+					}
+					err = m.failRefreshTransaction(tx, base, false, err)
+					if errors.Is(err, oauthrefresh.ErrRelogin) {
+						prepared = nil
+					}
+					return
+				}
+				if !tx.saved {
+					if tx.attempt.Unresolved(false) {
+						err = m.failRefreshTransaction(tx, base, true, err)
+						prepared = nil
+						return
+					}
+					if errSeal := tx.write(refreshCommitted, tx.record.Before); errSeal != nil {
+						err = m.failRefreshTransaction(tx, base, true, errSeal)
+						prepared = nil
+						return
+					}
+					tx.done = true
+				}
+			}()
+			defer tx.release()
+		}
+	}
 	currentExpectedVersion := expectedVersion
 	var latestCommitted *Auth
 	prepOpts := executionAuthRefreshOptions{

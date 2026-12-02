@@ -18,6 +18,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -502,7 +503,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		// Normal mint and 401 force-refresh share the exact same singleflight key
 		// (cacheKey) so concurrent callers coalesce onto one /token exchange and
 		// atomic compare-and-delete never evicts a freshly minted newer token.
-		flightCh := aicodeRefreshGroup.Load().DoChan(cacheKey, func() (any, error) {
+		flightCh := aicodeRefreshGroup.Load().DoChan(oauthrefresh.FlightKey(ctx, cacheKey), func() (any, error) {
 			flightNow := antigravityNow()
 			exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(cacheKey, flightNow)
 			if cooldownActive {
@@ -526,7 +527,12 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 			var expiresIn int64
 			reqStart := antigravityNow()
 			if refreshToken != "" {
-				tokenResp, errExchange := e.exchangeAICodeAccessToken(refreshCtx, auth, refreshToken, flags)
+				var tokenResp *antigravityTokenRefreshData
+				errExchange := cliproxyauth.WithOAuthRefreshJournal(refreshCtx, auth, func(journalCtx context.Context) error {
+					var errExchange error
+					tokenResp, errExchange = e.exchangeAICodeAccessToken(journalCtx, auth, refreshToken, flags)
+					return errExchange
+				})
 				if errExchange != nil {
 					return nil, errExchange
 				}
@@ -680,7 +686,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	httpClient, cleanup := newAntigravityAICodeOAuthHTTPClient(ctx, e.cfg, auth)
 	defer cleanup()
 	reqStart := antigravityNow()
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "aicode_oauth_refresh").Do(httpReq)
+	httpResp, errDo := oauthrefresh.Do(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "aicode_oauth_refresh"), httpReq, refreshToken)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -972,6 +978,9 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 			}
 			return refreshed, nil
 		}
+		if latest.RegistrationEpoch != 0 && oauthrefresh.FromContext(refreshCtx) == nil && latest.Attributes[cliproxyauth.AttributeSourceBackend] == cliproxyauth.AuthSourceFile {
+			return nil, statusErr{code: http.StatusUnauthorized, msg: "Antigravity credential must be refreshed by the auth manager"}
+		}
 		refreshed, errToken := e.refreshTokenWithOptions(refreshCtx, latest.Clone(), callCtx, discoverProject)
 		if errToken != nil {
 			return nil, errToken
@@ -1191,6 +1200,9 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 			// rotated refresh_token/metadata is persisted before rejecting replay.
 			return refreshed, nil
 		}
+		if latest.RegistrationEpoch != 0 && oauthrefresh.FromContext(refreshCtx) == nil && latest.Attributes[cliproxyauth.AttributeSourceBackend] == cliproxyauth.AuthSourceFile {
+			return nil, statusErr{code: http.StatusUnauthorized, msg: "Antigravity credential must be refreshed by the auth manager"}
+		}
 		refreshed, errToken := e.refreshTokenWithOptions(refreshCtx, latest.Clone(), callCtx, false)
 		if errToken != nil {
 			return nil, errToken
@@ -1278,7 +1290,7 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 
 	// Once the broad OAuth refresh starts, wait for the bounded flight so outer
 	// coordinators always persist any rotated refresh_token before releasing locks.
-	result, errRefresh, _ := antigravityRefreshGroup.Do(flightKey, func() (interface{}, error) {
+	result, errRefresh, _ := antigravityRefreshGroup.Do(oauthrefresh.FlightKey(ctx, flightKey), func() (interface{}, error) {
 		// A caller may leave, but shared credential acquisition must still be bounded.
 		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), antigravityCredentialAcquisitionTimeout)
 		defer cancelRefresh()

@@ -160,6 +160,9 @@ func (e *MetaExecutor) ensureAuth(ctx context.Context, auth *cliproxyauth.Auth) 
 	_, token := metaCreds(auth)
 	if token == "" {
 		if dcaToken := extractDCAToken(auth); dcaToken != "" {
+			if auth.RegistrationEpoch != 0 && auth.Attributes[cliproxyauth.AttributeSourceBackend] == cliproxyauth.AuthSourceFile {
+				return nil, statusErr{code: http.StatusUnauthorized, msg: "Meta credential must be prepared by the auth manager"}
+			}
 			refreshed, err := e.Refresh(ctx, auth)
 			if err != nil {
 				return nil, err

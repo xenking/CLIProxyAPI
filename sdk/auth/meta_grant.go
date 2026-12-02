@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"golang.org/x/sync/singleflight"
@@ -17,7 +18,7 @@ var metaRefreshGroup singleflight.Group
 
 // RefreshMeta mints an execution key and updates the associated subscription fields.
 func RefreshMeta(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, dcaToken string, client *http.Client) (*cliproxyauth.Auth, error) {
-	mintRes, err, _ := metaRefreshGroup.Do(dcaToken, func() (any, error) {
+	mintRes, err, _ := metaRefreshGroup.Do(oauthrefresh.FlightKey(ctx, dcaToken), func() (any, error) {
 		authSvc := metaauth.NewMetaAuthWithProxyURL(cfg, auth.ProxyURL)
 		if client != nil {
 			authSvc.SetHTTPClient(client)

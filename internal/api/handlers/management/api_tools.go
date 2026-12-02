@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -275,6 +276,9 @@ func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, 
 		return "", nil
 	}
 
+	if err := coreauth.RefreshJournalError(auth); err != nil {
+		return "", err
+	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		token, errToken := h.refreshAntigravityOAuthAccessToken(ctx, auth, requestProxyURL)
 		return token, errToken
@@ -322,6 +326,13 @@ func (h *Handler) resolveXAIToken(ctx context.Context, auth *coreauth.Auth, requ
 	var cfg *config.Config
 	if h != nil {
 		cfg = h.cfg
+	}
+	if h != nil && h.authManager != nil && h.authManager.UsesRefreshJournal() && auth.RegistrationEpoch != 0 {
+		fresh, err := h.authManager.ForceRefreshAuth(ctx, auth.ID)
+		if err != nil {
+			return "", err
+		}
+		return xaiTokenValue(fresh), nil
 	}
 	svc := xaiauth.NewXAIAuthWithProxyURL(cfg, proxyURL)
 	tokenEndpoint := xaiTokenEndpoint(auth)
@@ -565,6 +576,13 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 		return "", fmt.Errorf("antigravity refresh token missing")
 	}
 
+	if h != nil && h.authManager != nil && h.authManager.UsesRefreshJournal() && auth.RegistrationEpoch != 0 {
+		fresh, err := h.authManager.ForceRefreshAuth(ctx, auth.ID)
+		if err != nil {
+			return "", err
+		}
+		return tokenValueFromMetadata(fresh.Metadata), nil
+	}
 	tokenURL := strings.TrimSpace(antigravityOAuthTokenURL)
 	if tokenURL == "" {
 		tokenURL = "https://oauth2.googleapis.com/token"
@@ -586,7 +604,7 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 		Timeout:   defaultAPICallTimeout,
 		Transport: h.apiCallTransport(auth, requestProxyURL),
 	}
-	resp, errDo := httpClient.Do(req)
+	resp, errDo := oauthrefresh.Do(httpClient, req, refreshToken)
 	if errDo != nil {
 		return "", errDo
 	}

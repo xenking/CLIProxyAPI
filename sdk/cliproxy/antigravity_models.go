@@ -21,6 +21,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -2151,6 +2152,10 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 }
 
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
+	return acquireAntigravityAICodeAccessTokenWithJournal(ctx, credKey, refreshToken, proxyURL, nil, nil, userAgents...)
+}
+
+func acquireAntigravityAICodeAccessTokenWithJournal(ctx context.Context, credKey, refreshToken, proxyURL string, mgr *coreauth.Manager, auth *coreauth.Auth, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
 	now := antigravityNowFunc()
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
@@ -2169,7 +2174,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		token  string
 		status sdkauth.AntigravityProbeStatus
 	}
-	flightCh := antigravityAICodeTokenGroup.Load().DoChan(credKey, func() (any, error) {
+	flightCh := antigravityAICodeTokenGroup.Load().DoChan(oauthrefresh.FlightKey(ctx, credKey), func() (any, error) {
 		flightNow := antigravityNowFunc()
 		exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(credKey, flightNow)
 		if cooldownActive {
@@ -2195,13 +2200,36 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		if len(userAgents) > 0 {
 			ua = userAgents[0]
 		}
-		httpReq, errReq := sdkauth.NewAntigravityAICodeGrantRequest(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, ua)
+		var httpReq *http.Request
+		var errReq error
+		var resp *http.Response
+		var errHTTP error
+		var errJournal error
+		reqStart := antigravityNowFunc()
+		if mgr != nil && auth != nil {
+			errJournal = mgr.WithOAuthRefreshJournal(tokenCtx, auth, func(journalCtx context.Context) error {
+				httpReq, errReq = sdkauth.NewAntigravityAICodeGrantRequest(journalCtx, antigravityAICodeTokenEndpoint, refreshToken, ua)
+				if errReq != nil {
+					return nil
+				}
+				resp, errHTTP = oauthrefresh.Do(client, httpReq, refreshToken)
+				return errHTTP
+			})
+		} else {
+			httpReq, errReq = sdkauth.NewAntigravityAICodeGrantRequest(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, ua)
+			if errReq == nil {
+				resp, errHTTP = oauthrefresh.Do(client, httpReq, refreshToken)
+			}
+		}
 		if errReq != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 		}
-
-		reqStart := antigravityNowFunc()
-		resp, errHTTP := client.Do(httpReq)
+		if errJournal != nil {
+			if errors.Is(errJournal, oauthrefresh.ErrRelogin) {
+				return tokenFlightResult{status: sdkauth.AntigravityProbeStatusAuthError}, fmt.Errorf("execute aicode token request: %w", errJournal)
+			}
+			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("execute aicode token request: %w", errJournal)
+		}
 		if errHTTP != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("execute aicode token request: %w", errHTTP)
 		}
@@ -2310,7 +2338,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = userAgent
 	}
-	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenWithJournal(ctx, credKey, refreshToken, proxyURL, s.coreManager, auth, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2375,7 +2403,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		retried401 = true
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
-		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessTokenWithJournal(ctx, credKey, refreshToken, proxyURL, s.coreManager, auth, tokenUA)
 		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
 			switch freshStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:

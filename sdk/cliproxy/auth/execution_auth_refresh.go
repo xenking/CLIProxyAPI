@@ -12,6 +12,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
@@ -275,7 +276,34 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			}
 		}
 		base := latest.Clone()
-		updated, errRefresh := refresh(callCtx, base.Clone())
+		refreshCtx := callCtx
+		var tx *refreshTransaction
+		var ownTx *refreshTransaction
+		if existing := refreshTransactionFrom(callCtx); existing != nil {
+			tx = existing
+		} else {
+			var errTx error
+			refreshCtx, tx, errTx = m.beginRefreshTransaction(callCtx, base)
+			if errTx != nil {
+				return nil, errTx
+			}
+			if tx != nil {
+				ownTx = tx
+				defer tx.release()
+			}
+		}
+		updated, errRefresh := refresh(refreshCtx, base.Clone())
+		if ownTx != nil {
+			if tx.attempt.Unresolved(errRefresh == nil) || errors.Is(errRefresh, oauthrefresh.ErrRelogin) {
+				return nil, m.failRefreshTransaction(tx, base, true, errRefresh)
+			}
+			if errRefresh != nil {
+				errRefresh = m.failRefreshTransaction(tx, base, false, errRefresh)
+				if errors.Is(errRefresh, oauthrefresh.ErrRelogin) {
+					return nil, errRefresh
+				}
+			}
+		}
 		if errRefresh != nil {
 			statusCode := statusCodeFromError(errRefresh)
 			terminalOrRevoked := isTerminalRefreshError(base, errRefresh) || isAntigravityRevokedGrantError(errRefresh)
@@ -308,6 +336,11 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			return nil, errRefresh
 		}
 		if updated == nil {
+			if ownTx != nil {
+				if errSeal := m.sealRefreshTransactionWithoutSave(tx, base); errSeal != nil {
+					return nil, errSeal
+				}
+			}
 			if opts.onAuthUpdated != nil {
 				opts.onAuthUpdated(latest.Clone())
 			}
@@ -318,6 +351,9 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		}
 
 		if errOwnership := verifyPreparedAntigravityCredential(callCtx, auth.Provider, base, updated); errOwnership != nil {
+			if ownTx != nil && !tx.done {
+				return nil, m.failRefreshTransaction(tx, base, true, errOwnership)
+			}
 			return nil, errOwnership
 		}
 
@@ -358,7 +394,10 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 
 		// A successful refresh may have rotated upstream tokens after caller cancellation.
 		// Commit with context values intact while preserving epoch and version checks.
-		saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(callCtx), base, updated)
+		saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(refreshCtx), base, updated)
+		if ownTx != nil && !tx.saved {
+			return nil, m.failRefreshTransaction(tx, base, true, errUpdate)
+		}
 		if errUpdate != nil {
 			log.WithFields(log.Fields{"auth_id": base.ID, "credential": base.ID, "provider": base.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", base.Provider, base.ID, errUpdate)
 			if strictVersion && strings.Contains(errUpdate.Error(), "stale registration epoch") {

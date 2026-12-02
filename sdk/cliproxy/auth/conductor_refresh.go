@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/oauthrefresh"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -2061,6 +2062,30 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if m == nil {
 		return nil, errors.New("auth manager is nil")
 	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("auth id is empty")
+	}
+	result, err, _ := m.refreshFlights.Do(id, func() (any, error) {
+		return m.runCredentialRefreshAtVersion(ctx, id, failedAccessToken, registrationEpoch, credentialVersion)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, nil
+	}
+	auth, _ := result.(*Auth)
+	if auth == nil {
+		return nil, nil
+	}
+	return auth.Clone(), nil
+}
+
+func (m *Manager) runCredentialRefreshAtVersion(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64) (*Auth, error) {
+	if m == nil {
+		return nil, errors.New("auth manager is nil")
+	}
 	var onPersistDone func()
 	ctx, onPersistDone = detachAutoRefreshPersistDone(ctx)
 	forceRefresh := isForceRefreshContext(ctx)
@@ -2136,6 +2161,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	if credentialVersion != 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
+	}
+	if auth.LastError != nil && auth.LastError.Code == refreshUncertainCode && !forceRefresh {
+		return nil, oauthrefresh.ErrRelogin
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
@@ -2283,14 +2311,43 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if errOwnership := verifyAntigravityRequestCredential(ctx, base.Provider, base, false); errOwnership != nil {
 		return nil, errOwnership
 	}
+	ctx, launcher := m.installLazyRefreshJournal(ctx, base)
 	// Attach the Manager execution refresh coordinator so background probes spawned
 	// inside Refresh can detach it and still serialize and persist follow-up refreshes.
 	refreshCtx := m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{holdRefreshLock: true})
 	updated, err := exec.Refresh(refreshCtx, base.Clone())
+	if launcher != nil && launcher.failure() != nil {
+		return nil, launcher.failure()
+	}
+	var tx *refreshTransaction
+	if launcher != nil {
+		tx = launcher.transaction()
+		if tx != nil {
+			ctx = attachLaunchedRefreshTransaction(ctx, tx)
+			defer tx.release()
+		}
+	}
+	if tx == nil && errors.Is(err, oauthrefresh.ErrRelogin) {
+		return nil, oauthrefresh.ErrRelogin
+	}
+	if tx != nil {
+		if tx.attempt.Unresolved(err == nil) || errors.Is(err, oauthrefresh.ErrRelogin) {
+			return nil, m.failRefreshTransaction(tx, base, true, err)
+		}
+		if err != nil {
+			err = m.failRefreshTransaction(tx, base, false, err)
+			if errors.Is(err, oauthrefresh.ErrRelogin) {
+				return nil, err
+			}
+		}
+	}
 	// A background refresh has no request to replay. Its existing version
 	// checks protect the store; only an in-flight request needs lineage proof.
 	if err == nil && requestAttemptedAuthsFromContext(ctx) != nil {
 		if errOwnership := verifyPreparedAntigravityCredential(ctx, base.Provider, base, updated); errOwnership != nil {
+			if tx != nil && !tx.done {
+				return nil, m.failRefreshTransaction(tx, base, true, errOwnership)
+			}
 			return nil, errOwnership
 		}
 	}
@@ -2403,6 +2460,12 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
 	if err != nil {
+		if tx != nil && !tx.done {
+			err = m.failRefreshTransaction(tx, base, false, err)
+			if errors.Is(err, oauthrefresh.ErrRelogin) {
+				return nil, err
+			}
+		}
 		return nil, m.recordRefreshFailure(ctx, id, base, failedAccessToken, credentialVersion, forceRefresh, now, err)
 	}
 	if updated == nil {
@@ -2462,6 +2525,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		commitCtx = withAutoRefreshPersistDone(commitCtx, onPersistDone)
 	}
 	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(commitCtx, base, updated)
+	if tx != nil && !tx.saved {
+		return nil, m.failRefreshTransaction(tx, base, true, errUpdate)
+	}
 	if errUpdate != nil {
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)

@@ -240,6 +240,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
 	}
+	journalBlocked := checkRefreshJournal(m.refreshJournalDir(), auth)
 	now := time.Now()
 	if auth.Generation == 0 {
 		auth.Generation = 1
@@ -303,6 +304,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
+	}
+	if journalBlocked {
+		markRefreshUncertain(auth)
 	}
 	auth.Generation = 1
 	aliasTableBeforeSave := m.oauthModelAlias.Load()
@@ -499,6 +503,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, false, false, false, fmt.Errorf("update auth: %w", errWeight)
 	}
+	journalBlocked := mode == updateModeReplace && checkRefreshJournal(m.refreshJournalDir(), auth)
 	isFileSnapshot := mode == updateModeReplace && auth.HasFileSnapshot()
 	if isFileSnapshot {
 		m.mu.RLock()
@@ -869,9 +874,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
 	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
 		// A minted Meta key must reach the store before requests can use it.
-		if persistMetaMint {
+		if persistMetaMint || refreshTransactionFrom(ctx) != nil {
 			m.mu.Unlock()
-			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
+			return nil, false, baseSuperseded, false, fmt.Errorf("persist prepared or refreshed auth: %w", errPersist)
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
@@ -933,6 +938,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		if reconcileOrphanedAuthUnavailable(auth, now) {
 			cooldownStateChanged = true
 		}
+	}
+	if journalBlocked {
+		markRefreshUncertain(auth)
 	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
@@ -1268,6 +1276,12 @@ func (m *Manager) Load(ctx context.Context) error {
 	items, err := store.List(ctx)
 	if err != nil {
 		return err
+	}
+	dir := m.refreshJournalDir()
+	for _, auth := range items {
+		if recoverRefreshJournal(dir, auth) {
+			markRefreshUncertain(auth)
+		}
 	}
 	// A reload can also reintroduce an ID previously removed from this
 	// manager. Invalidate those registrations, not an ordinary warm startup.
